@@ -1,0 +1,11 @@
+Bibliografía utilizada EEA:
+
+https://grf-labs.github.io/grf/articles/grf_guide.html?utm_source=chatgpt.com
+
+https://chenxing.space/blog/a-walkthrough-of-how-causal-forest-works/
+
+https://www.youtube.com/watch?v=3eQUnzHII0M
+
+https://bookdown.org/stanfordgsbsilab/ml-ci-tutorial/hte-i-binary-treatment.html?utm_source=chatgpt.com
+
+https://www.aeaweb.org/articles?id=10.1257/app.20150149

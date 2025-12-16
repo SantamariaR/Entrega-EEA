@@ -1,0 +1,283 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(grf)
+library(dplyr)
+set.seed(123)
+```
+
+# Introducción
+
+En este notebook se presenta un tutorial detallado sobre el uso de **Causal Random Forest**
+(CRF), una extensión causal del algoritmo de Random Forest, utilizando los datos del
+experimento analizado en **Bruhn et al. (2016)**.
+
+El objetivo es mostrar, paso a paso, cómo estimar **efectos causales promedio y
+heterogéneos**, siguiendo el flujo de trabajo propuesto por el paquete
+**Generalized Random Forests (grf)**.
+
+---
+
+# El experimento de Bruhn et al. (2016)
+
+Bruhn et al. (2016) evalúan el impacto de un programa de **educación financiera** implementado
+en escuelas secundarias de Brasil. El estudio se diseñó como un **Ensayo Controlado Aleatorio
+(RCT)**, donde la asignación al tratamiento se realizó a nivel de **escuela**.
+
+Esto implica que:
+
+- El tratamiento no se asigna a estudiantes individuales, sino a clusters (escuelas).
+- Las observaciones dentro de una misma escuela no son independientes.
+- La inferencia debe ajustarse por la estructura de clustering.
+
+El dataset contiene aproximadamente 17.000 estudiantes e incluye:
+
+- Un resultado medido luego de la intervención.
+- Un indicador binario de tratamiento.
+- Un identificador de escuela.
+- Un conjunto amplio de covariables medidas antes del tratamiento.
+
+---
+
+# Paso 1: Configuración de datos y diagnóstico
+
+Comenzamos cargando los datos 
+
+```{r data}
+df <- read.csv("bruhn2016.csv")
+df
+```
+
+
+
+y definiendo las variables relevantes para el análisis causal.
+
+```{r}
+Y <- df$outcome.test.score
+W <- df$treatment
+school <- df$school
+
+X <- df %>%
+  select(-outcome.test.score, -treatment, -school) %>%
+  mutate(across(where(is.character), as.factor)) %>%
+  as.data.frame()
+```
+
+
+## Diagnóstico de datos faltantes
+
+Cantidad de datos faltantes:
+
+```{r}
+colSums(is.na(X))
+```
+
+Viendo por registro:
+```{r}
+porcentaje <- mean(rowSums(is.na(X)) > 0) * 100
+cat(round(porcentaje, 1), "% de los registros tienen al menos un NA")
+```
+
+En este conjunto de datos, aproximadamente el 29% de las observaciones presentan al menos
+una covariable faltante. Dado que el estudio es un RCT, es importante verificar que el patrón
+de datos faltantes no difiera sistemáticamente entre tratados y controles.
+
+```{r}
+t.test(W ~ !complete.cases(X))
+```
+
+
+---
+
+# Paso 2: Ajuste del Bosque Causal
+
+Para ajustar el Bosque Causal utilizamos la función `causal_forest()`.
+
+## Probabilidad de tratamiento
+
+Dado que este es un **experimento aleatorio**, la probabilidad de recibir tratamiento es
+conocida y constante.
+
+```{r propensity}
+W.hat <- rep(0.5, length(W))
+```
+
+Que ocurre si no se especifica W.hat?
+
+W.hat es la probabilidad condiciona de haber recibido el tratamiento W dadas las
+covariables X. Si no se especifica W.hat, antes de entrenar con causal_forest, el 
+modelo entrena un probability_forest para estimar los W.hat. Para luego ejecutar
+el casual_forest.
+
+
+## Ajuste del modelo
+
+Incorporamos explícitamente la variable de agrupación (`school`) para obtener inferencia
+válida bajo aleatorización a nivel de escuela.
+
+```{r cf}
+cf <- causal_forest(
+  X = X,
+  Y = Y,
+  W = W,
+  W.hat = W.hat,
+  clusters = school,
+  honesty.fraction = 0.5
+)
+```
+
+Que es lo que obtenemos como resultado del causal_forest:
+
+```{r}
+data.frame(CATE = cf$predictions,X)
+```
+
+```{r}
+hist(cf$predictions)
+```
+
+
+
+# Paso 3: Estimación de resúmenes causales
+
+## A. Efecto Promedio del Tratamiento (ATE)
+
+Aunque el foco principal está en la heterogeneidad, comenzamos estimando el **ATE**, que en
+`grf` se calcula mediante un estimador AIPW (doblemente robusto).
+
+```{r ate}
+ate <- average_treatment_effect(cf)
+ate
+```
+
+---
+
+## B. Importancia de variables para la heterogeneidad
+
+Veamos como se relacionan alguna covariables con las predicciones de CATE. En primera instancia 
+uno podría gráficar el impacto de cada una de las covariables en las distribuciones de CATE, por ejemplo:
+
+
+```{r}
+stripchart(cf$predictions~df$saves.money.for.future.purchases,vertical=TRUE)
+```
+
+
+```{r}
+stripchart(cf$predictions~df$has.computer.with.internet.at.home,vertical=TRUE)
+```
+
+```{r}
+stripchart(cf$predictions~df$financial.autonomy.index,vertical=TRUE)
+```
+
+La función `variable_importance()` permite identificar qué covariables fueron más utilizadas
+en las divisiones de los árboles, priorizando aquellas que generan mayor heterogeneidad en el
+efecto del tratamiento.
+
+```{r varimp}
+vi <- variable_importance(cf)
+ranked.vars <- order(vi, decreasing = TRUE)
+head(colnames(X)[ranked.vars])
+```
+
+---
+
+## C. Mejor Proyección Lineal (BLP)
+
+La **Best Linear Projection (BLP)** resume la heterogeneidad proyectando los CATEs estimados
+sobre un subconjunto de covariables.
+
+```{r blp}
+best_linear_projection(cf, X[, ranked.vars[1:5]])
+```
+
+La interpretación de estos coeficientes permite identificar qué características están
+asociadas con mayores o menores beneficios del programa.
+
+---
+
+# Paso 4: Evaluación de la heterogeneidad (RATE)
+
+Las estimaciones individuales de CATE son ruidosas. Para evaluar si el modelo logra ordenar
+correctamente a los individuos según su beneficio esperado, utilizamos el
+**Rank-Weighted Average Treatment Effect (RATE)**.
+
+Para obtener inferencia válida, se utiliza una división de la muestra a nivel de escuela.
+
+```{r rate}
+unique.schools <- unique(school)
+train.schools <- sample(unique.schools, length(unique.schools) / 2)
+train <- school %in% train.schools
+
+train.forest <- causal_forest(
+  X[train, ], Y[train], W[train],
+  W.hat = 0.5, clusters = school[train]
+)
+
+tau.hat.eval <- predict(train.forest, X[!train, ])$predictions
+
+eval.forest <- causal_forest(
+  X[!train, ], Y[!train], W[!train],
+  W.hat = 0.5, clusters = school[!train]
+)
+
+rate.cate <- rank_average_treatment_effect(eval.forest, tau.hat.eval)
+rate.cate
+```
+
+Un RATE significativamente positivo sugiere la presencia de heterogeneidad del efecto del
+tratamiento.
+
+---
+
+# Paso 5: Aprendizaje de políticas
+
+Una vez identificada la heterogeneidad, el siguiente paso es diseñar reglas simples de
+asignación del tratamiento. Esto se puede hacer utilizando el paquete `policytree`.
+
+El algoritmo utiliza las puntuaciones doblemente robustas como recompensas empíricas para
+aprender una política interpretable.
+
+```{r policy, eval=FALSE}
+library(policytree)
+
+samples.by.school <- split(seq_along(school), school)
+num.schools <- length(samples.by.school)
+train <- unlist(samples.by.school[sample(1:num.schools, num.schools / 2)])
+
+
+eval <- (1:nrow(X))[-train]
+not.missing <- which(complete.cases(X))
+train <- train[which(train %in% not.missing)]
+eval <- eval[which(eval %in% not.missing)]
+
+
+dr.scores <- get_scores(cf)
+
+cost <- ate[["estimate"]]
+dr.rewards <- cbind(control=-dr.scores, treat=dr.scores - cost)
+
+tree.depth1 <- policy_tree(X[train, ], dr.rewards[train, ], depth = 1, min.node.size = 100)
+pi.hat.eval <- predict(tree.depth1, X[eval, ]) - 1
+
+treat.eval <- eval[pi.hat.eval == 1]
+dont.treat.eval <- eval[pi.hat.eval == 0]
+
+plot(tree.depth1, leaf.labels = c("dont treat", "treat"))
+```
+
+
+
+
+
+
+
+
+
+
+
+
